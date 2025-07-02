@@ -1,0 +1,235 @@
+substitutions:
+  devicename: sprsun
+  friendly_name: SPRSun
+  description: "Heat Pump Controller"
+
+esphome:
+  name: "${devicename}"
+  comment: "${description}"
+  friendly_name: "${description}"
+  project:
+    name: "${devicename}.${description}"
+    version: 0.0.1
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  baud_rate: 0
+
+api:
+
+web_server:
+  port: 80
+  version: 3
+
+ota:
+  - platform: esphome
+
+wifi:
+  power_save_mode: none
+  ap:
+    ssid: "${devicename}"
+    password: "${devicename}-setup"
+
+captive_portal:
+
+interval:
+  - interval: 1s
+    then:
+      if:
+        condition:
+          wifi.connected:
+        then:
+          - output.turn_off: green_led_out
+        else:
+          - output.turn_on: green_led_out
+          - delay: 500ms
+          - output.turn_off: green_led_out
+
+  - interval: 500ms
+    then:
+      if:
+        condition:
+          api.connected:
+        then:
+          - output.turn_off: orange_led_out
+        else:
+          - if:
+              condition:
+                wifi.connected
+              then:
+                - output.turn_on: orange_led_out
+                - delay: 250ms
+                - output.turn_off: orange_led_out
+              else:
+                - output.turn_off: orange_led_out
+
+uart:
+  - id: mod_bus
+    tx_pin: 17
+    rx_pin: 16
+    baud_rate: 19200
+    stop_bits: 2
+
+modbus:
+  flow_control_pin: 5
+  id: heatpump_modbus
+
+output:
+  - platform: gpio
+    id: orange_led_out
+    pin: GPIO18
+  - platform: gpio
+    id: green_led_out
+    pin: GPIO19
+
+modbus_controller:
+  - id: "${devicename}"
+    address: 0x1
+    modbus_id: heatpump_modbus
+    setup_priority: -10
+    update_interval: 10s
+
+sensor:
+  - platform: uptime
+    id: uptime_sec
+
+  # Temperature & power sensors
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Return Water Temperature"
+    address: 188
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    filters: [{ multiply: 0.1 }]
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Outlet Temperature"
+    address: 189
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    filters: [{ multiply: 0.1 }]
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Ambient Temperature"
+    address: 190
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    filters: [{ multiply: 0.1 }]
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Hot Water Temperature"
+    address: 195
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    filters: [{ multiply: 0.1 }]
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "BLDC Motor Power"
+    address: 333
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "W"
+    filters: [{ multiply: 1000 }]
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Voltage"
+    address: 334
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "V"
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Current"
+    address: 335
+    register_type: read
+    value_type: S_WORD
+    unit_of_measurement: "A"
+    filters: [{ multiply: 0.1 }]
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Return Valve Position"
+    address: 11
+    register_type: read
+    value_type: U_WORD
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Heater Active"
+    address: 12
+    register_type: read
+    value_type: U_WORD
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "AC Linkage"
+    address: 3
+    register_type: read
+    value_type: U_WORD
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Fan Mode Raw"
+    address: 12
+    register_type: read
+    value_type: U_WORD
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Status Register"
+    address: 217
+    register_type: holding
+    value_type: U_WORD
+    internal: true
+
+switch:
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Unit On"
+    address: 40
+    register_type: coil
+
+number:
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Hot Water Setpoint"
+    address: 3
+    register_type: holding
+    value_type: S_WORD
+    min_value: 10
+    max_value: 55
+    step: 0.5
+    write_lambda: |-
+      return { (int)(x * 10) };
+
+select:
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Mode"
+    address: 0
+    value_type: U_WORD
+    optionsmap:
+      "Off": 0
+      "Cooling": 1
+      "Heating": 2
+      "Hot Water": 3
+      "Hot Water + Cooling": 4
+      "Hot Water + Heating": 5
+  - platform: modbus_controller
+    modbus_controller_id: sprsun
+    name: "Fan Mode"
+    address: 12
+    value_type: U_WORD
+    optionsmap:
+      "Off": 0
+      "Daytime": 1
+      "Night": 2
+      "Eco": 3
+      "Pressure": 4

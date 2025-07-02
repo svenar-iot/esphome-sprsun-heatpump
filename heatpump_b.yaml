@@ -1,0 +1,4784 @@
+# Based on pastbin xPGEsygu
+
+substitutions:
+  devicename: sprsun
+  friendly_name: SPRSun
+  description: "Heat Pump Controller"
+
+esphome:
+  name: "${devicename}"
+  comment: "${description}"
+  friendly_name: "${description}"
+  project:
+    name: "${devicename}.${description}"
+    version: 0.0.1
+  on_boot:
+    - priority: -100.0
+      then:
+        if:
+          condition:
+            binary_sensor.is_on: defrost
+          then:
+            - globals.set:
+                id: number_compressor_starts
+                value: '0'
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  baud_rate: 0
+
+api:
+
+web_server:
+  port: 80
+  version: 3
+
+ota:
+  - platform: esphome
+
+wifi:
+  power_save_mode: none
+  ap:
+    ssid: "${devicename}"
+    password: "${devicename}-setup"
+
+captive_portal:
+
+interval:
+  - interval: 1s
+    then:
+      if:
+        condition:
+          wifi.connected:
+        then:
+          - output.turn_off: green_led_out
+        else:
+          - output.turn_on: green_led_out
+          - delay: 500ms
+          - output.turn_off: green_led_out
+
+  - interval: 500ms
+    then:
+      if:
+        condition:
+          api.connected:
+        then:
+          - output.turn_off: orange_led_out
+        else:
+          - if:
+              condition:
+                wifi.connected
+              then:
+                - output.turn_on: orange_led_out
+                - delay: 250ms
+                - output.turn_off: orange_led_out
+              else:
+                - output.turn_off: orange_led_out
+
+uart:
+  - id: mod_bus #sprsun
+    tx_pin: 17
+    rx_pin: 16
+    baud_rate: 19200
+    stop_bits: 2
+
+modbus:
+  - id: mod_bus_sprsun
+    uart_id: mod_bus
+    send_wait_time: 200ms
+    flow_control_pin: GPIO5
+
+output:
+  - platform: gpio
+    id: orange_led_out
+    pin: GPIO18
+  - platform: gpio
+    id: green_led_out
+    pin: GPIO19
+
+modbus_controller:
+  - id: sprsun_pc
+    address: 0x01
+    modbus_id: mod_bus_sprsun
+    update_interval: 5s
+    setup_priority: -10
+
+globals:
+  - id: number_compressor_starts
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: unmasked_value_timeband1
+    type: uint16_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: number_defrost
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+# Pump 2
+  - id: on_boot_pump2
+    type: bool
+    initial_value: "true"
+  - id: fan_pump2_state
+    type: bool
+  - id: pump2_stop_pwm
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: fan_pump2_value
+    type: float
+    restore_value: yes
+    initial_value: "0.3"
+
+
+binary_sensor: 
+- platform: modbus_controller
+  modbus_controller_id: sprsun_pc
+  name: Warming DHW
+  id: hotwater_demand
+  register_type: holding
+  address: 0x0003
+  bitmask: 0x01
+
+- platform: modbus_controller
+  modbus_controller_id: sprsun_pc
+  name: Warming CO
+  id: heating_demand
+  register_type: holding
+  address: 0x0003
+  bitmask: 0x02
+
+- platform: modbus_controller
+  modbus_controller_id: sprsun_pc
+  name: Defrost
+  id: defrost
+  register_type: holding
+  address: 0x0003
+  bitmask: 0x80
+  on_press:
+    - globals.set:
+        id: number_defrost
+        value: '1'
+  on_release: 
+    - delay: 7s
+    - globals.set:
+        id: number_defrost
+        value: '0'
+
+
+- platform: modbus_controller
+  modbus_controller_id: sprsun_pc
+  name: Compressor operation
+  id: compressor_demand
+  register_type: holding
+  address: 0x0004
+  bitmask: 0x01
+  on_press:
+    then:
+      - lambda: 'id(number_compressor_starts)++;'
+
+text_sensor:
+  - platform: template
+    id: pump1_status
+    name: "Pump CO status"
+    icon: mdi:thermostat
+
+  - platform: template
+    id: pump2_status
+    name: "Pump CO 2 status"
+    icon: mdi:thermostat
+
+  - platform: template
+    name: ${friendly_name} Uptime 
+    lambda: |-
+      int total_seconds = id(uptime_sec).state;
+      int days = total_seconds / (24 * 3600);
+      int remaining = total_seconds % (24 * 3600); 
+      int hours = remaining / 3600;
+      remaining %= 3600;
+      int minutes = remaining / 60;
+      int seconds = remaining % 60;
+      return 
+        std::to_string(days) + "d " + 
+        std::to_string(hours) + "h " + 
+        std::to_string(minutes) + "m " + 
+        std::to_string(seconds) + "s";
+    icon: mdi:clock-start
+    update_interval: 60s
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Switching input symbol
+    id: switching_input_symbol
+    register_type: holding
+    address: 0x0002
+    response_size: 2
+    raw_encode: HEXBYTES
+    #bitmask: 0
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "A/C Linkage switch, ";
+       if ((data[idx] & 0x0002) != 0) z += "Linkage switch, ";
+       if ((data[idx] & 0x0004) != 0) z += "Heating linkage, ";
+       if ((data[idx] & 0x0008) != 0) z += "Cooling linkage, ";
+       if ((data[idx] & 0x0010) != 0) z += "Flow Switch, ";
+       if ((data[idx] & 0x0020) != 0) z += "High pessure switch, ";
+       if ((data[idx] & 0x0040) != 0) z += "Phase sequence detection, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Working status mark
+    id: working_status_mark
+    register_type: holding
+    address: 0x0003
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Hot water demand, ";
+       if ((data[idx] & 0x0002) != 0) z += "Heating demand, ";
+       if ((data[idx] & 0x0004) != 0) z += "With or without heating, ";
+       if ((data[idx] & 0x0008) != 0) z += "With or without cooling, ";
+       if ((data[idx] & 0x0010) != 0) z += "Anti-Legionella on, ";
+       if ((data[idx] & 0x0020) != 0) z += "Cooling demand, ";
+       if ((data[idx] & 0x0040) != 0) z += "Alarm downtime, ";
+       if ((data[idx] & 0x0080) != 0) z += "Defrost, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Output symbol 1
+    id: output_symbol_1
+    register_type: holding
+    address: 0x0004
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Compressor, ";
+       if ((data[idx] & 0x0002) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Fan, ";
+       if ((data[idx] & 0x0040) != 0) z += "4-way valve, ";
+       if ((data[idx] & 0x0080) == 0) z += "Low fan speed, ";
+       if ((data[idx] & 0x0080) == 128) z += "High fan speed, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+
+       
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Output symbol 2
+    id: output_symbol_2
+    register_type: holding
+    address: 0x0005
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Chasis heater, ";
+       if ((data[idx] & 0x0002) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Heating heater, ";
+       if ((data[idx] & 0x0040) != 0) z += "Three-way valve, ";
+       if ((data[idx] & 0x0080) != 0) z += "Hotwater heater, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+ 
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Output symbol 3
+    id: output_symbol_3
+    register_type: holding
+    address: 0x0006
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "A/C PUMP, ";
+       if ((data[idx] & 0x0002) != 0) z += "Crank heater, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Assistant solenoid valve, ";
+       if ((data[idx] & 0x0040) != 0) z += "Pump, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+       
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 1
+    id: failure_symbol_1
+    register_type: holding
+    address: 0x0007
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Hotwater temp, ";
+       if ((data[idx] & 0x0002) != 0) z += "Ambi temp, ";
+       if ((data[idx] & 0x0004) != 0) z += "Coil temp, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Outlet temp, ";
+       if ((data[idx] & 0x0020) != 0) z += "High pressure sensor failure, ";
+       if ((data[idx] & 0x0040) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0080) != 0) z += "Phase sequence, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+ 
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 2
+    id: failure_symbol_2
+    register_type: holding
+    address: 0x0008
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Water flow failure, ";
+       if ((data[idx] & 0x0002) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0004) != 0) z += "High protection of heating water outlet, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0040) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 3
+    id: failure_symbol_3
+    register_type: holding
+    address: 0x0009
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0002) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0040) != 0) z += "Outlet gas temp failure, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+       
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 4
+    id: failure_symbol_4
+    register_type: holding
+    address: 0x000A
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Water inlet temp failure, ";
+       if ((data[idx] & 0x0002) != 0) z += "Exhaust temperature is too high, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Low protection of cooling water outlet, ";
+       if ((data[idx] & 0x0040) != 0) z += "Inlet gas temp failure, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+       
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 5
+    id: failure_symbol_5
+    register_type: holding
+    address: 0x000B
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Low pressure protection, ";
+       if ((data[idx] & 0x0002) != 0) z += "High pressure protection, ";
+       if ((data[idx] & 0x0004) != 0) z += "Coil temperature is too high, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0020) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0040) != 0) z += "High pressure sensor failure, ";
+       if ((data[idx] & 0x0080) != 0) z += "Low pressure sensor failure, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 6
+    id: failure_symbol_6
+    register_type: holding
+    address: 0x000C
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0002) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Sec antifreeze, ";
+       if ((data[idx] & 0x0020) != 0) z += "One antifreeze, ";
+       if ((data[idx] & 0x0040) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Failure symbol 7
+    id: failure_symbol_7
+    register_type: holding
+    address: 0x000D
+    response_size: 2
+    raw_encode: HEXBYTES
+    lambda: |-
+       std::string z = "";
+       int idx = item->offset+1;
+       if ((data[idx] & 0x0001) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0002) != 0) z += "Ambient temperature is too low, ";
+       if ((data[idx] & 0x0004) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0008) != 0) z += "Invalid, ";
+       if ((data[idx] & 0x0010) != 0) z += "Frequency conversion module is faulty ";
+       if ((data[idx] & 0x0020) != 0) z += "2# DC fan failure, ";
+       if ((data[idx] & 0x0040) != 0) z += "1# DC fan failure, ";
+       if ((data[idx] & 0x0080) != 0) z += "Invalid, ";
+   
+       if(z.length() > 0){
+         z.pop_back();
+       }
+       return {z};
+
+sensor:
+  - platform: internal_temperature
+    name: "Internal Temperature"
+
+  - name: "Number of compressor starts" # From global variable To HA
+    id: number_of_compressor_starts
+    platform: template
+    accuracy_decimals: 0
+    lambda: 'return id(number_compressor_starts);'
+    update_interval: 60s
+    state_class: measurement
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: parameter_marker_definition_raw
+    register_type: holding
+    address: 0x0032
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: control_mark_1_raw
+    register_type: holding
+    address: 0x0033
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: control_mark_2_raw
+    register_type: holding
+    address: 0x0034
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: timeband_raw
+    register_type: holding
+    address: 0x0035
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: week_set_of_timeband_1_raw
+    register_type: holding
+    address: 0x01AD
+    value_type: U_WORD
+    lambda: |-
+      // Update the global var unmasked_value_timeband1
+      id(unmasked_value_timeband1) = x;
+      return x;
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: week_set_of_timeband_2_raw
+    register_type: holding
+    address: 0x01AE
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    id: week_set_of_timeband_3_raw
+    register_type: holding
+    address: 0x01AF
+    value_type: U_WORD
+
+  - platform: duty_time
+    name: "Working time Warming CO"
+    id: work_time_heating
+    lambda: "return id(compressor_demand).state && id(heating_demand).state;"
+    restore: false
+    last_time:
+      name: Last time Warming CO 
+
+
+  - platform: duty_time
+    name: "Working time Warming DHW"
+    id: work_time_hot_water
+    lambda: "return id(compressor_demand).state && id(hotwater_demand).state;"
+    restore: false
+    last_time:
+      name: Last time Warming DHW
+ 
+  - platform: duty_time
+    name: "Compressor operating time"
+    id: work_time
+    sensor: compressor_demand
+    restore: false
+    last_time:
+      name: Last time Warming
+
+  - platform: wifi_signal
+    name: ${friendly_name} RSSI
+    update_interval: 60s
+    id: wifi_signal_db
+    entity_category: "diagnostic"
+
+  - platform: copy
+    source_id: wifi_signal_db
+    name: "WiFi Signal Percent"
+    filters:
+      - lambda: return min(max(2 * (x + 100.0), 0.0), 100.0);
+    unit_of_measurement: "%"
+    entity_category: "diagnostic"
+    device_class: ""
+
+  - platform: uptime
+    id: uptime_sec
+ 
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Return temperature
+    id: inlet_temp
+    register_type: holding
+    address: 0x000E 
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.1;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} DHW temperature
+    id: hotwater_temp
+    register_type: holding
+    address: 0x000F
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.1;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Outside temperature
+    id: ambi_temp
+    register_type: holding
+    address: 0x0011
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.5;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Supply temperature
+    id: outlet_temp
+    register_type: holding
+    address: 0x0012
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.1;
+    accuracy_decimals: 2
+ 
+  - platform: template
+    name: ${friendly_name} delta woda
+    id: delta
+    icon: mdi:delta
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    accuracy_decimals: 2
+    update_interval: 5s
+    lambda: |-
+      return id(outlet_temp).state - id(inlet_temp).state;
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Gas temperature - inlet
+    id: suct_gas_temp
+    register_type: holding
+    address: 0x0015
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.5;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Evaporation temperature (Coil temp.)
+    id: coil_temp
+    register_type: holding
+    address: 0x0016
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.5;
+    accuracy_decimals: 2
+    
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Power consumption
+    id: power_w
+    register_type: holding
+    address: 0x0017
+    unit_of_measurement: "W"
+    device_class: "power"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Gas temperature - outlet
+    id: exhaust_temp
+    register_type: holding
+    address: 0x001B
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+ 
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} EEV 1
+    id: EEV_1_step
+    register_type: holding
+    address: 0x001C
+    unit_of_measurement: "P"
+    device_class: "temperature"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} EEV 2
+    id: EEV_2_step
+    register_type: holding
+    address: 0x001D
+    unit_of_measurement: "P"
+    device_class: "temperature"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 0
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Compressor frequency
+    id: comp_frequency
+    register_type: holding
+    address: 0x001E
+    unit_of_measurement: "Hz"
+    device_class: "frequency"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Frequency conversion failure 1
+    id: freq_failure_1
+    register_type: holding
+    address: 0x001F
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Frequency conversion failure 2
+    id: freq_failure_2
+    register_type: holding
+    address: 0x0020
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} DC bus voltage
+    id: dc_bus_voltage
+    register_type: holding
+    address: 0x0021
+    unit_of_measurement: "V"
+    device_class: "voltage"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Driving temperature
+    id: driving_temp
+    register_type: holding
+    address: 0x0022
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.5;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Compressor current
+    id: comp_current
+    register_type: holding
+    address: 0x0023
+    unit_of_measurement: "A"
+    device_class: "current"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Compressor frequency target
+    id: comp_frequency_target
+    register_type: holding
+    address: 0x0024
+    unit_of_measurement: "Hz"
+    device_class: "frequency"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Fan 1
+    id: dc_fan_1_speed
+    register_type: holding
+    address: 0x0026
+    unit_of_measurement: "RPM"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Fan 2
+    id: dc_fan_2_speed
+    register_type: holding
+    address: 0x0027
+    unit_of_measurement: "RPM"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Evaporation temperature
+    id: evap_temp
+    register_type: holding
+    address: 0x0028
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.1;
+    accuracy_decimals: 2
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Condensation temperature
+    id: cond_temp
+    register_type: holding
+    address: 0x0029
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    value_type: S_WORD
+    filters:
+      - lambda: return x * 0.1;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Frequency conversion fault 8 bits higher
+    id: freq_conv_fault_8_bits_higher
+    register_type: holding
+    address: 0x002A
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Frequency conversion fault 8 bits lower
+    id: freq_conv_fault_8_bits_lower
+    register_type: holding
+    address: 0x002B
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 2
+    
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Controller Version
+    id: controller_version
+    register_type: holding
+    address: 0x002C
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 0
+    skip_updates: 10
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Display Version
+    id: display_version
+    register_type: holding
+    address: 0x002D
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 0
+    skip_updates: 10
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} DC pump speed
+    id: dc_pump_speed
+    register_type: holding
+    address: 0x002E
+    unit_of_measurement: "%"
+    #device_class: "frequency"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Compression pressure
+    id: suct_press
+    register_type: holding
+    address: 0x002F
+    unit_of_measurement: "bar"
+    device_class: "pressure"
+    value_type: U_WORD
+    filters:
+      - multiply: 0.01
+    accuracy_decimals: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Discharge pressure
+    id: disch_press
+    register_type: holding
+    address: 0x0030
+    unit_of_measurement: "bar"
+    device_class: "pressure"
+    value_type: U_WORD
+    filters:
+      - multiply: 0.01
+    accuracy_decimals: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Fan target speed
+    id: dc_fan_target
+    register_type: holding
+    address: 0x0031
+    unit_of_measurement: "RPM"
+    value_type: U_WORD
+    filters:
+      - lambda: return x * 1.0;
+    accuracy_decimals: 0
+ 
+select:
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Unit Mode
+    id: p06_unit_mode
+    address: 0x0036
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 6
+    optionsmap:
+      "DHW": 0
+      "Warming": 1
+      "Cooling": 2
+      "Warming + DHW": 3
+      "Cooling + DHW": 4
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Circulation pump mode m/a
+    id: f13_dc_pump_mode
+    address:  0x0186
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 6
+    optionsmap:
+      "Manual": 0
+      "Auto": 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Compressor mode
+    id: f23_compressor_mode
+    address:  0x0190
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 6
+    optionsmap:
+      "Daily": 0
+      "ECO": 1
+      "Night": 2
+      "Test": 3
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Warming/Cooling switch from outside temperature
+    id: g09_enable_switch
+    address:  0x0191
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 10
+    optionsmap:
+      "Off": 0
+      "On": 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Legionella Sterilization Day
+    #icon: "mdi:fan"
+    id: weekday_of_antilegionella
+    address:  0x019B
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 10
+    optionsmap:
+      "Sunday": 0
+      "Monday": 1
+      "Tuesday": 2
+      "Wednesday": 3
+      "Thursday": 4
+      "Friday": 5
+      "Saturday": 6
+
+  - platform: modbus_controller
+    modbus_controller_id: sprsun_pc
+    name: ${friendly_name} Circulation pump mode
+    id: g02_pump_work
+    address:  0x019E
+    entity_category: config
+    value_type: U_WORD
+    optimistic: false
+    skip_updates: 10
+    optionsmap:
+      "Interval": 0
+      "Continuous": 1
+      "Upon request": 2
+
+#####################################   PARAMETER MARKER DEFINITION
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Heat pump on/off switch"
+    id: on_off
+    address: 0x0032
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 1
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0001));
+      if ((x & 0x0001) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0001) == 1)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(parameter_marker_definition_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0001) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "MV mode 0-Auto, 1-Manual #(bit add: 0x321 - A45)"
+    id: mv_mode
+    address: 0x0032
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "AUTO": 0
+      "MANUAL": 2
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0002));
+      if ((x & 0x0002) == 0)
+        return  std::string("AUTO");
+      if ((x & 0x0002) == 2)
+        return  std::string("MANUAL");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(parameter_marker_definition_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0002) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Manual frequency selection #(bit add: 0x322)"
+    id: manual_frequency_selection
+    address: 0x0032
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 4
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0004));
+      if ((x & 0x0004) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0004) == 4)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(parameter_marker_definition_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0004) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "AV Mode 0-Auto, 1-Manual #(bit add: 0x325 - B01)"
+    id: av_mode
+    address: 0x0032
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "AUTO": 0
+      "MANUAL": 32
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0020));
+      if ((x & 0x0020) == 0)
+        return  std::string("AUTO");
+      if ((x & 0x0020) == 32)
+        return  std::string("MANUAL");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(parameter_marker_definition_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0020) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "AV init outlet setpoint #(bit add: 0x326 - B93)"
+    id: av_init_outlet_stp
+    address: 0x0032
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 64
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0040));
+      if ((x & 0x0040) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0040) == 64)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(parameter_marker_definition_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0040) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+############################################    CONTROL MARK 1
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Constant frequency adjust 0-NO, 1-YES #bit add: 0x0330 - R29"
+    id: constant_freq_adj
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "NO": 0
+      "YES": 1
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0001));
+      if ((x & 0x0001) == 0)
+        return  std::string("NO");
+      if ((x & 0x0001) == 1)
+        return  std::string("YES");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0001) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Pressure switch enable 0-unuse, 1-use #bit add: 0x0331 - F01"
+    id: pressure_switch_enable
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 2
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0002));
+      if ((x & 0x0002) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0002) == 2)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0002) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "AV cool enable 0-use, 1-unuse #bit add: 0x0332 - B74"
+    id: av_cool_enable
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 4
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0004));
+      if ((x & 0x0004) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0004) == 4)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0004) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "AV control mode 0-enhan, 1-exhau #bit add: 0x0333 - B92"
+    id: av_control_mode
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "ENHAN": 0
+      "EXHAU": 8
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0008));
+      if ((x & 0x0008) == 0)
+        return  std::string("ENHAN");
+      if ((x & 0x0008) == 8)
+        return  std::string("EXHAU");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0008) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "DC fan 1 enable 0-Unuse, 1-Use #bit add: 0x0334 - D01"
+    id: dc_fan_1_enable
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 16
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0010));
+      if ((x & 0x0010) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0010) == 16)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0010) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "DC fan 2 enable 0-Unuse, 1-Use #bit add: 0x0335 - D02"
+    id: dc_fan_2_enable
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 32
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0020));
+      if ((x & 0x0020) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0020) == 32)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0020) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Parameters reset 0-Unuse, 1-Use #bit add: 0x0336"
+    id: parameters_reset
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 64
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0040));
+      if ((x & 0x0040) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0040) == 64)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0040) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Failure reset 0-Unuse, 1-Use #bit add: 0x0337"
+    id: failure_reset
+    address: 0x0033
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 128
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0080));
+      if ((x & 0x0080) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0080) == 128)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_1_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0080) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+############################################     CONTROL MARK 2
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Anti-legionella Enable 0-Unuse, 1-Use #bit add: 0x0340"
+    id: antilegionella_enable
+    address: 0x0034
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 1
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0001));
+      if ((x & 0x0001) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0001) == 1)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_2_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0001) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Two/Three function 0-Unuse, 1-Use #bit add: 0x0341"
+    id: two_three_function
+    address: 0x0034
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "UNUSE": 0
+      "USE": 2
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0002));
+      if ((x & 0x0002) == 0)
+        return  std::string("UNUSE");
+      if ((x & 0x0002) == 2)
+        return  std::string("USE");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(control_mark_2_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0002) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+##################################################            TIMEBAND
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Timeband 1 Enable #bit add: 0x0350"
+    id: timeband_1
+    address: 0x0035
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 1
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0001));
+      if ((x & 0x0001) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0001) == 1)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(timeband_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0001) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Timeband 2 Enable #bit add: 0x0351"
+    id: timeband_2
+    address: 0x0035
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 2
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0002));
+      if ((x & 0x0002) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0002) == 2)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(timeband_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0002) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+  - platform: modbus_controller
+    use_write_multiple: true
+    modbus_controller_id: sprsun_pc
+    name: "Timeband 3 Enable #bit add: 0x0352"
+    id: timeband_3
+    address: 0x0035
+    entity_category: config
+    value_type: U_WORD
+    optionsmap:
+      "OFF": 0
+      "ON": 4
+    lambda: |-
+      //ESP_LOGE("main","Modbus Number incoming value = %d",x);
+      //ESP_LOGE("main","Modbus eval value = %d",(x & 0x0004));
+      if ((x & 0x0004) == 0)
+        return  std::string("OFF");
+      if ((x & 0x0004) == 4)
+        return  std::string("ON");
+      return {};
+    write_lambda: |-
+      //ESP_LOGE("main","Modbus write gets = %d",value);
+      uint16_t unmodified =  id(timeband_raw).state;
+      //ESP_LOGE("main","Modbus write unmodified = %d", unmodified);
+      uint16_t modified = ((unmodified & ~0x0004) | value);
+      //ESP_LOGE("main","Modbus write to write = %d", modified);
+      return modified;
+
+############################################################################
+number:
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H01 Defrost frequency
+      address: 0x0037
+      skip_updates: 10
+      unit_of_measurement: "Hz"
+      id: h01_defrost_freq
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config 
+ 
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H08 Defrost period 1
+      address: 0x0038
+      skip_updates: 10
+      unit_of_measurement: "MIN"
+      id: h08_defrost_period_1
+      value_type: U_WORD
+      min_value: 10
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config  
+ 
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H11 Defrost period 2
+      address: 0x0039
+      skip_updates: 10      
+      unit_of_measurement: "MIN"
+      id: h11_defrost_period_1
+      value_type: U_WORD
+      min_value: 10
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config  
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H11 Defrost period 3
+      address: 0x003A
+      skip_updates: 10      
+      unit_of_measurement: "MIN"
+      id: h14_defrost_period_3
+      value_type: U_WORD
+      min_value: 10
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config  
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H15 Comp total run
+      address: 0x003B
+      skip_updates: 10      
+      unit_of_measurement: "MIN"
+      id: h15_comp_total_run
+      value_type: U_WORD
+      min_value: 1
+      max_value: 300
+      lambda: "return x * 5.0;"
+      write_lambda: "return x / 5.0;"
+      step: 1
+      mode: box
+      entity_category: config 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H16 Comp continuous run
+      address: 0x003C
+      skip_updates: 10      
+      unit_of_measurement: "MIN"
+      id: h16_comp_continuous_run
+      value_type: U_WORD
+      min_value: 5
+      max_value: 90
+      step: 1
+      mode: box
+      entity_category: config 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H05 Defrost time
+      address: 0x003D
+      skip_updates: 10      
+      unit_of_measurement: "MIN"
+      id: h05_defrost_time
+      value_type: U_WORD
+      min_value: 5
+      max_value: 20
+      step: 1
+      mode: box
+      entity_category: config
+
+#########################################################
+###   STOP DELTA TEMP WARMING: 4, DELTA TEMP WARMING (HYSTERESIS): 5 (SOMETIMES 6-7)
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} P03 Hysteresis CO
+      address: 0x00C6
+      unit_of_measurement: "°C"
+      id: p03_temp_diff_co
+      value_type: U_WORD
+      min_value: 2
+      max_value: 18
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F39 Stop delta temp Warming CO
+      address: 0x00C7
+      unit_of_measurement: "°C"
+      id: f39_ac_constant_temp_diff
+      value_type: U_WORD
+      min_value: 1
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} P05 Hysteresis DHW
+      address: 0x00C8
+      unit_of_measurement: "°C"
+      id: p05_temp_diff_cwu
+      value_type: U_WORD
+      min_value: 2
+      max_value: 18
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F40 Stop delta temp Warming DHW
+      address: 0x00C9
+      unit_of_measurement: "°C"
+      id: f40_wt_constant_temp_diff
+      value_type: U_WORD
+      min_value: 0
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} P04 Setting DHW
+      address: 0x00CA
+      unit_of_measurement: "°C"
+      id: p04_hotwater_setpoint
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 6
+      bitmask: 0x00FF 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} P02 Setting Cooling
+      address: 0x00CB
+      unit_of_measurement: "°C"
+      id: p02_cooling_setpoint
+      value_type: U_WORD
+      min_value: 12
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 6
+      bitmask: 0x00FF 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} P01 Setting CO
+      address: 0x00CC
+      unit_of_measurement: "°C"
+      id: p01_heating_setpoint
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 6
+      bitmask: 0x00FF 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F44 Water (DHW) temp calibration
+      address: 0x00CD
+      unit_of_measurement: "°C"
+      id: f44_wt_temp_calibration
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F45 Inlet temp calibration
+      address: 0x00CE
+      unit_of_measurement: "°C"
+      id: f45_inlet_temp_calibration
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F46 Outlet temp calibration
+      address: 0x00CF
+      unit_of_measurement: "°C"
+      id: f46_outlet_temp_calibration
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F49 Water temp offset stp.
+      address: 0x00D0
+      unit_of_measurement: "°C"
+      id: f49_wt_temp_offset_stp
+      value_type: U_WORD
+      min_value: 30
+      max_value: 55
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F50 Inlet temp offset stp.
+      address: 0x00D1
+      unit_of_measurement: "°C"
+      id: f50_inlet_temp_offset_stp
+      value_type: U_WORD
+      min_value: 30
+      max_value: 55
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F42 Water Temp Offset
+      address: 0x00D2
+      unit_of_measurement: "°C"
+      id: f42_water_temp_offset
+      value_type: U_WORD
+      min_value: 0
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F43 Inlet Temp Offset
+      address: 0x00D3
+      unit_of_measurement: "°C"
+      id: f43_inlet_temp_offset
+      value_type: U_WORD
+      min_value: 0
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H03 Defrost in stp.
+      address: 0x00D4
+      unit_of_measurement: "°C"
+      id: h03_defrost_in_stp
+      value_type: S_WORD
+      min_value: -15
+      max_value: -1
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H04 Defrost exit stp.
+      address: 0x00D5
+      unit_of_measurement: "°C"
+      id: h04_defrost_exit_stp
+      value_type: U_WORD
+      min_value: 1
+      max_value: 40
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H07 Def ambient coil 1
+      address: 0x00D6
+      unit_of_measurement: "°C"
+      id: h07_def_ambi_coil_1
+      value_type: U_WORD
+      min_value: 0
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H10 Def ambient coil 2
+      address: 0x00D7
+      unit_of_measurement: "°C"
+      id: h10_def_ambi_coil_2
+      value_type: U_WORD
+      min_value: 0
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H13 Def ambient coil 3
+      address: 0x00D8
+      unit_of_measurement: "°C"
+      id: h13_def_ambi_coil_3
+      value_type: U_WORD
+      min_value: 0
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H09 Defrost ambient stp. 1
+      address: 0x00D9
+      unit_of_measurement: "°C"
+      id: h09_defrost_ambi_stp_1
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H12 Defrost ambient stp. 2
+      address: 0x00DA
+      unit_of_measurement: "°C"
+      id: h12_defrost_ambi_stp_2
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} H04 Defrost ambient stp.
+      address: 0x00DB
+      unit_of_measurement: "°C"
+      id: h04_defrost_ambi_stp_3
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A02 MV heating SH 1 (T => 14 °C)
+      address: 0x00DC
+      unit_of_measurement: "°C"
+      id: a02_mv_heating_sh_1
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A03 MV heating SH 2 [9, 14)
+      address: 0x00DD
+      unit_of_measurement: "°C"
+      id: a03_mv_heating_sh_2
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A04 MV heating SH 3 [4, 9)
+      address: 0x00DE
+      unit_of_measurement: "°C"
+      id: a04_mv_heating_sh_3
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A05 MV heating SH 4 [-5, 4)
+      address: 0x00DF
+      unit_of_measurement: "°C"
+      id: a05_mv_heating_sh_4
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A06 MV heating SH 5 [-10, -5)
+      address: 0x00E0
+      unit_of_measurement: "°C"
+      id: a06_mv_heating_sh_5
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A07 MV heating SH 6 [-16, -10)
+      address: 0x00E1
+      unit_of_measurement: "°C"
+      id: a07_mv_heating_sh_6
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A08 MV heating SH 7 [-23, -16)
+      address: 0x00E2
+      unit_of_measurement: "°C"
+      id: a08_mv_heating_sh_7
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A09 MV heating SH 8 (T < -23 °C)
+      address: 0x00E3
+      unit_of_measurement: "°C"
+      id: a00_mv_heating_sh_8
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A10 MV cooling SH 1 (T >=  38 °C)
+      address: 0x00E4
+      unit_of_measurement: "°C"
+      id: a10_mv_cooling_sh_1
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A11 MV cooling SH 2 [30, 38 °C)
+      address: 0x00E5
+      unit_of_measurement: "°C"
+      id: a11_mv_cooling_sh_2
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A12 MV cooling SH 3 [25, 30 °C)
+      address: 0x00E6
+      unit_of_measurement: "°C"
+      id: a12_mv_cooling_sh_3
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A13 MV cooling SH 4 (T < 25 °C)
+      address: 0x00E7
+      unit_of_measurement: "°C"
+      id: a13_mv_cooling_sh_4
+      value_type: S_WORD
+      min_value: -5
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} A42 MV exhaust stp.
+      address: 0x00E8
+      unit_of_measurement: "°C"
+      id: a42_mv_exhaust_stp
+      value_type: U_WORD
+      min_value: 70
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B03 AV start ambient
+      address: 0x00E9
+      unit_of_measurement: "°C"
+      id: b03_av_start_ambi
+      value_type: U_WORD
+      min_value: 11
+      max_value: 45
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B09 AV exhaust stp.
+      address: 0x00EA
+      unit_of_measurement: "°C"
+      id: b03_av_exhaust_ambi
+      value_type: U_WORD
+      min_value: 70
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B10 AV off exhaust stp.
+      address: 0x00EB
+      unit_of_measurement: "°C"
+      id: b10_av_off_exh_stp
+      value_type: U_WORD
+      min_value: 40
+      max_value: 70
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B11 AV heating SH 1 (T >= 14 °C)
+      address: 0x00EC
+      unit_of_measurement: "°C"
+      id: b11_av_heating_sh_1
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B12 AV heating SH 2 [9, 14 °C)
+      address: 0x00ED
+      unit_of_measurement: "°C"
+      id: b12_av_heating_sh_2
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B13 AV heating SH 3 [4, 9 °C)
+      address: 0x00EE
+      unit_of_measurement: "°C"
+      id: b13_av_heating_sh_3
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B14 AV heating SH 4 [-5, 4 °C)
+      address: 0x00EF
+      unit_of_measurement: "°C"
+      id: b14_av_heating_sh_4
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B15 AV heating SH 5 [-10, -5 °C)
+      address: 0x00F0
+      unit_of_measurement: "°C"
+      id: b15_av_heating_sh_5
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B16 AV heating SH 6 [-16, -10 °C)
+      address: 0x00F1
+      unit_of_measurement: "°C"
+      id: b16_av_heating_sh_6
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B17 AV heating SH 7 [-23, -16 °C)
+      address: 0x00F2
+      unit_of_measurement: "°C"
+      id: b17_av_heating_sh_7
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} B18 AV heating SH 8 (T < -23 °C)
+      address: 0x00F3
+      unit_of_measurement: "°C"
+      id: b18_av_heating_sh_8
+      value_type: S_WORD
+      min_value: -10
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} D21 AC fan switch ambient. 1
+      address: 0x00F4
+      unit_of_measurement: "°C"
+      id: d21_ac_fan_switch_ambi_1
+      value_type: S_WORD
+      min_value: -10
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} D22 AC fan switch ambient. 2
+      address: 0x00F5
+      unit_of_measurement: "°C"
+      id: d22_ac_fan_switch_ambi_2
+      value_type: S_WORD
+      min_value: -10
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R16 Exhaust high TP0
+      address: 0x00F6
+      unit_of_measurement: "°C"
+      id: r16_exhaust_high_tp0
+      value_type: U_WORD
+      min_value: 50
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R17 Exhaust high TP1
+      address: 0x00F7
+      unit_of_measurement: "°C"
+      id: r17_exhaust_high_tp1
+      value_type: U_WORD
+      min_value: 50
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R18 Exhaust high TP2
+      address: 0x00F8
+      unit_of_measurement: "°C"
+      id: r18_exhaust_high_tp2
+      value_type: U_WORD
+      min_value: 50
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R19 Exhaust high TP3
+      address: 0x00F9
+      unit_of_measurement: "°C"
+      id: r19_exhaust_high_tp3
+      value_type: U_WORD
+      min_value: 50
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R19 Exhaust high TP4
+      address: 0x00FA
+      unit_of_measurement: "°C"
+      id: r20_exhaust_high_tp4
+      value_type: U_WORD
+      min_value: 50
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Manual frequency setting
+      address: 0x00FB
+      unit_of_measurement: "Hz"
+      id: manual_frequency_setting
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R00 (T >= 14 °C)
+      address: 0x00FC
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r00
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R01 [9, 14 °C)
+      address: 0x00FD
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r01
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R02 [4, 9 °C)
+      address: 0x00FE
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r02
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R03 [-5, 4 °C)
+      address: 0x00FF
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r03
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R30 [-10, -5 °C)
+      address: 0x0100
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r30
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R31 [-16, -10 °C)
+      address: 0x0101
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r31
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R32 [-23, -16 °C)
+      address: 0x0102
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r32
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of water R33 (T < -23 °C)
+      address: 0x0103
+      unit_of_measurement: "Hz"
+      id: freq_of_water_r33
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#############
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R04 (T >= 14 °C)
+      address: 0x0104
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r04
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R05 [9, 14 °C)
+      address: 0x0105
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r05
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R06 [4, 9 °C)
+      address: 0x0106
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r06
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R07 [-5, 4 °C)
+      address: 0x0107
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r07
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R08 [-10, -5 °C)
+      address: 0x0108
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r08
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R09 [-16, -10 °C)
+      address: 0x0109
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r09
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R10 [-23, -16 °C)
+      address: 0x010A
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r10
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of heat R11 (T < -23 °C)
+      address: 0x010B
+      unit_of_measurement: "Hz"
+      id: freq_of_heat_r11
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+####################
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of cool R12 (T >= 38 °C)
+      address: 0x010C
+      unit_of_measurement: "Hz"
+      id: freq_of_cool_r12
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of cool R13 [30, 38 °C)
+      address: 0x010D
+      unit_of_measurement: "Hz"
+      id: freq_of_cool_r13
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of cool R14 [25, 30 °C)
+      address: 0x010E
+      unit_of_measurement: "Hz"
+      id: freq_of_cool_r14
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency of cool R15 (T < 25 °C)
+      address: 0x010F
+      unit_of_measurement: "Hz"
+      id: freq_of_cool_r15
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+##################################################
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust lower limit R21
+      address: 0x0110
+      unit_of_measurement: "Hz"
+      id: freq_adj_lower_limit_r21
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust lower limit R22
+      address: 0x0111
+      unit_of_measurement: "Hz"
+      id: freq_adj_lower_limit_r22
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust lower limit R23
+      address: 0x0112
+      unit_of_measurement: "Hz"
+      id: freq_adj_lower_limit_r23
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust lower limit R24
+      address: 0x0113
+      unit_of_measurement: "Hz"
+      id: freq_adj_lower_limit_r24
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust upper limit R25
+      address: 0x0114
+      unit_of_measurement: "Hz"
+      id: freq_adj_upper_limit_r25
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust upper limit R26
+      address: 0x0115
+      unit_of_measurement: "Hz"
+      id: freq_adj_upper_limit_r26
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust upper limit R27
+      address: 0x0116
+      unit_of_measurement: "Hz"
+      id: freq_adj_upper_limit_r27
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Frequency adjust upper limit R28
+      address: 0x0117
+      unit_of_measurement: "Hz"
+      id: freq_adj_upper_limit_r28
+      value_type: U_WORD
+      min_value: 0
+      max_value: 125
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+############################################
+
+### Timeband 1 time
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 1 ON hour
+      address: 0x0119
+      unit_of_measurement: "H"
+      id: timeband_1_on_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10      
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 1 ON minutes
+      address: 0x011A
+      unit_of_measurement: "M"
+      id: timeband_1_on_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 1 OFF hour
+      address: 0x011B
+      unit_of_measurement: "H"
+      id: timeband_1_off_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 1 OFF minutes
+      address: 0x011C
+      unit_of_measurement: "M"
+      id: timeband_1_off_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+
+### Timeband 2 time
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 2 ON hour
+      address: 0x011D
+      unit_of_measurement: "H"
+      id: timeband_2_on_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 2 ON minutes
+      address: 0x011E
+      unit_of_measurement: "M"
+      id: timeband_2_on_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 2 OFF hour
+      address: 0x011F
+      unit_of_measurement: "H"
+      id: timeband_2_off_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 2 OFF minutes
+      address: 0x0120
+      unit_of_measurement: "M"
+      id: timeband_2_off_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+
+### Timeband 3 time
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 3 ON hour
+      address: 0x0121
+      unit_of_measurement: "H"
+      id: timeband_3_on_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 3 ON minutes
+      address: 0x0122
+      unit_of_measurement: "M"
+      id: timeband_3_on_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 3 OFF hour
+      address: 0x0123
+      unit_of_measurement: "H"
+      id: timeband_3_off_hour
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Timeband 3 OFF minutes
+      address: 0x0124
+      unit_of_measurement: "M"
+      id: timeband_3_off_minutes
+      value_type: U_WORD
+      min_value: 0
+      max_value: 59
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+     
+#################################################################
+
+#ECO mode frequency for DHW
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R34
+      address: 0x012D
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r34
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R35
+      address: 0x012E
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r35
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R36
+      address: 0x012F
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r36
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R37
+      address: 0x0130
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r37
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R38
+      address: 0x0131
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r38
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R39
+      address: 0x0132
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r39
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R40
+      address: 0x0133
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r40
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of water R41
+      address: 0x0134
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_water_r41
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# ECO mode frequency for heating
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R42
+      address: 0x0135
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r42
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R43
+      address: 0x0136
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r43
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R44
+      address: 0x0137
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r44
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R45
+      address: 0x0138
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r45
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R46
+      address: 0x0139
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r46
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R47
+      address: 0x013A
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r47
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R48
+      address: 0x013B
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r48
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of heat R49
+      address: 0x013C
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_heat_r49
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+
+#################################################################
+
+# ECO mode frequency for cooling
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of cool R50
+      address: 0x013D
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_cool_r50
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of cool R51
+      address: 0x013E
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_cool_r51
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of cool R52
+      address: 0x013F
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_cool_r52
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} ECO frequency of cool R53
+      address: 0x0140
+      unit_of_measurement: "Hz"
+      id: eco_freq_of_cool_r53
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Night mode frequency for DHW
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R54
+      address: 0x0141
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r54
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R55
+      address: 0x0142
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r55
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R56
+      address: 0x0143
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r56
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R57
+      address: 0x0144
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r57
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R58
+      address: 0x0145
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r58
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R59
+      address: 0x0146
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r59
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R60
+      address: 0x0147
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r60
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of water R61
+      address: 0x0148
+      unit_of_measurement: "Hz"
+      id: night_freq_of_water_r61
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Night mode frequency for CO
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R62
+      address: 0x0149
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r62
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R63
+      address: 0x014A
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r63
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R64
+      address: 0x014B
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r64
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R65
+      address: 0x014C
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r65
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R66
+      address: 0x014D
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r66
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R67
+      address: 0x014E
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r67
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R68
+      address: 0x014F
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r68
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of heat R69
+      address: 0x0150
+      unit_of_measurement: "Hz"
+      id: night_freq_of_heat_r69
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Night mode frequency for cooling
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of cool R70
+      address: 0x0151
+      unit_of_measurement: "Hz"
+      id: night_freq_of_cool_r70
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of cool R71
+      address: 0x0152
+      unit_of_measurement: "Hz"
+      id: night_freq_of_cool_r71
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of cool R72
+      address: 0x0153
+      unit_of_measurement: "Hz"
+      id: night_freq_of_cool_r72
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Night frequency of cool R73
+      address: 0x0154
+      unit_of_measurement: "Hz"
+      id: night_freq_of_cool_r73
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Test Mode Frequency for DHW
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R74
+      address: 0x0155
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r74
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R75
+      address: 0x0156
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r75
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R76
+      address: 0x0157
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r76
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R77
+      address: 0x0158
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r77
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R78
+      address: 0x0159
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r78
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R79
+      address: 0x015A
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r79
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R80
+      address: 0x015B
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r80
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of water R81
+      address: 0x015C
+      unit_of_measurement: "Hz"
+      id: test_freq_of_water_r81
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Test mode frequency for CO
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R82
+      address: 0x015D
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r82
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R83
+      address: 0x015E
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r83
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R84
+      address: 0x015F
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r84
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R85
+      address: 0x0160
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r85
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R86
+      address: 0x0161
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r86
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R87
+      address: 0x0162
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r87
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R88
+      address: 0x0163
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r88
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Test frequency of heat R89
+      address: 0x0164
+      unit_of_measurement: "Hz"
+      id: test_freq_of_heat_r89
+      value_type: U_WORD
+      min_value: 30
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Outside temperature in ECO mode for CO
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E01 Economic heat ambient 1
+      address: 0x0169
+      unit_of_measurement: "°C"
+      id: e01_economic_heat_ambi_1
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E02 Economic heat ambient 2
+      address: 0x016A
+      unit_of_measurement: "°C"
+      id: e02_economic_heat_ambi_2
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E03 Economic heat ambient 3
+      address: 0x016B
+      unit_of_measurement: "°C"
+      id: e03_economic_heat_ambi_3
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E04 Economic heat ambient 4
+      address: 0x016C
+      unit_of_measurement: "°C"
+      id: e04_economic_heat_ambi_4
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#################################################################
+
+# Outside temperature in ECO mode for DHW
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E05 Economic water ambient 1
+      address: 0x016D
+      unit_of_measurement: "°C"
+      id: e05_economic_water_ambi_1
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E06 Economic water ambient 2
+      address: 0x016E
+      unit_of_measurement: "°C"
+      id: e06_economic_water_ambi_2
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E07 Economic water ambient 3
+      address: 0x016F
+      unit_of_measurement: "°C"
+      id: e07_economic_water_ambi_3
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E08 Economic water ambient 4
+      address: 0x0170
+      unit_of_measurement: "°C"
+      id: e08_economic_water_ambi_4
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+# Outside temperature in ECO mode for cooling
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E09 Economic cool ambient 1
+      address: 0x0171
+      unit_of_measurement: "°C"
+      id: e09_economic_cool_ambi_1
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E10 Economic cool ambient 2
+      address: 0x0172
+      unit_of_measurement: "°C"
+      id: e10_economic_cool_ambi_2
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E11 Economic cool ambient 3
+      address: 0x0173
+      unit_of_measurement: "°C"
+      id: e11_economic_cool_ambi_3
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E12 Economic cool ambient 4
+      address: 0x0174
+      unit_of_measurement: "°C"
+      id: e12_economic_cool_ambi_4
+      value_type: S_WORD
+      min_value: -30
+      max_value: 50
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+# Temperature in ECO mode for CO
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E13 Economic heat temp 1
+      address: 0x0175
+      unit_of_measurement: "°C"
+      id: e13_economic_heat_temp_1
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF 
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E14 Economic heat temp 2
+      address: 0x0176
+      unit_of_measurement: "°C"
+      id: e14_economic_heat_temp_2
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E15 Economic heat temp 3
+      address: 0x0177
+      unit_of_measurement: "°C"
+      id: e15_economic_heat_temp_3
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E16 Economic heat temp 4
+      address: 0x0178
+      unit_of_measurement: "°C"
+      id: e16_economic_heat_temp_4
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+#################################################################
+
+# ECO mode temperature for DHW
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E17 Economic water temp 1
+      address: 0x0179
+      unit_of_measurement: "°C"
+      id: e17_economic_water_temp_1
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E18 Economic water temp 2
+      address: 0x017A
+      unit_of_measurement: "°C"
+      id: e18_economic_water_temp_2
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E19 Economic water temp 3
+      address: 0x017B
+      unit_of_measurement: "°C"
+      id: e19_economic_water_temp_3
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E20 Economic water temp 4
+      address: 0x017C
+      unit_of_measurement: "°C"
+      id: e20_economic_water_temp_4
+      value_type: U_WORD
+      min_value: 10
+      max_value: 55
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+
+# ECO mode temperature for cooling
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E21 Economic cool temp 1
+      address: 0x017D
+      unit_of_measurement: "°C"
+      id: e21_economic_cool_temp_1
+      value_type: U_WORD
+      min_value: 12
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E22 Economic cool temp 2
+      address: 0x017E
+      unit_of_measurement: "°C"
+      id: e22_economic_cool_temp_2
+      value_type: U_WORD
+      min_value: 12
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E23 Economic cool temp 3
+      address: 0x017F
+      unit_of_measurement: "°C"
+      id: e23_economic_cool_temp_3
+      value_type: U_WORD
+      min_value: 12
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} E24 Economic cool temp 4
+      address: 0x0180
+      unit_of_measurement: "°C"
+      id: e24_economic_cool_temp_4
+      value_type: U_WORD
+      min_value: 12
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+ 
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G08 DHW Heater Delay
+      address: 0x0181
+      unit_of_measurement: "min"
+      id: g08_comp_delay
+      value_type: U_WORD
+      min_value: 1
+      max_value: 60
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G06 Central Heating Heater Delay
+      address: 0x0182
+      unit_of_measurement: "min"
+      id: g06_comp_delay
+      value_type: U_WORD
+      min_value: 1
+      max_value: 60
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G07 external temperature of switching on the DHW heater
+      address: 0x0183
+      unit_of_measurement: "°C"
+      id: g07_hotwater_heater_ext
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G05 outside temperature for switching on the central heating heater
+      address: 0x0184
+      unit_of_measurement: "°C"
+      id: g05_heating_heater_ext
+      value_type: S_WORD
+      min_value: -30
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G03 Circulation pump operation time in Interval mode
+      address: 0x0185
+      unit_of_measurement: "min"
+      id: g03_start_internal
+      value_type: U_WORD
+      min_value: 1
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F14 DC pump cycle
+      address: 0x0187
+      unit_of_measurement: "s"
+      id: f14_dc_pump_cycle
+      value_type: U_WORD
+      min_value: 10
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F15 DC pump frequency set
+      address: 0x0188
+      unit_of_measurement: "%"
+      id: f15_dc_pump_freq_set
+      value_type: U_WORD
+      min_value: 10
+      max_value: 100
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F16 DC pump max frequency
+      address: 0x0189
+      unit_of_measurement: "%"
+      id: f16_dc_pump_max_freq
+      value_type: U_WORD
+      min_value: 10
+      max_value: 100
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F17 DC pump min frequency
+      address: 0x018A
+      unit_of_measurement: "%"
+      id: f17_dc_pump_min_freq
+      value_type: U_WORD
+      min_value: 10
+      max_value: 100
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F18 DC pump scale factor
+      address: 0x018B
+      id: f18_dc_pump_scale_factor
+      value_type: U_WORD
+      min_value: 1
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F19 DC pump difference
+      address: 0x018C
+      id: f19_dc_pump_diff
+      value_type: U_WORD
+      min_value: 0
+      max_value: 100
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G04 Delta circulation pump
+      address: 0x018D
+      unit_of_measurement: "°C"
+      id: g04_delta_temp_set
+      value_type: U_WORD
+      min_value: 5
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G10 Switching temperature Warming/Cooling
+      address: 0x0192
+      unit_of_measurement: "°C"
+      id: g10_ambtemp_switch_setp
+      value_type: S_WORD
+      min_value: -20
+      max_value: 30
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} G11 Warming/Cooling switching hysteresis
+      address: 0x0193
+      unit_of_measurement: "°C"
+      id: g11_ambtemp_diff
+      value_type: U_WORD
+      min_value: 1
+      max_value: 10
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F27 Limit frequency temp diff
+      address: 0x0194
+      unit_of_measurement: "°C"
+      id: f27_limit_freq_temp_diff
+      value_type: U_WORD
+      min_value: 5
+      max_value: 20
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F28 Dec frequency temp diff
+      address: 0x0195
+      unit_of_measurement: "°C"
+      id: f28_dec_freq_temp_diff
+      value_type: U_WORD
+      min_value: 5
+      max_value: 20
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F29 Limit frequency outlet low
+      address: 0x0196
+      unit_of_measurement: "°C"
+      id: f29_limit_freq_outlet_low
+      value_type: U_WORD
+      min_value: 0
+      max_value: 20
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F30 Dec frequency outlet low
+      address: 0x0197
+      unit_of_measurement: "°C"
+      id: f30_dec_freq_outlet_low
+      value_type: U_WORD
+      min_value: 0
+      max_value: 20
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F31 Limit frequency outlet high
+      address: 0x0198
+      unit_of_measurement: "°C"
+      id: f31_limit_freq_outlet_high
+      value_type: U_WORD
+      min_value: 30
+      max_value: 80
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F32 Dec frequency outlet high
+      address: 0x0199
+      unit_of_measurement: "°C"
+      id: f32_dec_freq_outlet_low
+      value_type: U_WORD
+      min_value: 30
+      max_value: 80
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+ 
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Anti-legionella mode temperature setting
+      address: 0x019A
+      unit_of_measurement: "°C"
+      id: temp_setpoint_of_antilegionella
+      value_type: U_WORD
+      min_value: 30
+      max_value: 70
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Start Anti-legionella mode
+      address: 0x019C
+      unit_of_measurement: "hour"
+      id: start_timer_of_antilegionella
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Stop Anti-legionella mode
+      address: 0x019D
+      unit_of_measurement: "hour"
+      id: stop_timer_of_antilegionella
+      value_type: U_WORD
+      min_value: 0
+      max_value: 23
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F35 Antifreeze cycle
+      address: 0x019F
+      unit_of_measurement: "min"
+      id: f35_antifreeze_cycle
+      value_type: U_WORD
+      min_value: 1
+      max_value: 60
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F36 Three-way valve cycle
+      address: 0x01A0
+      unit_of_measurement: "hour"
+      id: f36_threeway_valve_cycle
+      value_type: U_WORD
+      min_value: 1
+      max_value: 60
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F37 Pump cycle in error
+      address: 0x01A1
+      unit_of_measurement: "min"
+      id: f37_pump_cycle_in_error
+      value_type: U_WORD
+      min_value: 1
+      max_value: 120
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F38 Comp frequency cycle
+      address: 0x01A2
+      unit_of_measurement: "s"
+      id: f38_comp_freq_cycle
+      value_type: U_WORD
+      min_value: 20
+      max_value: 60
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} F41 Air too low stp.
+      address: 0x01A3
+      unit_of_measurement: "°C"
+      id: f41_air_too_low_stp
+      value_type: S_WORD
+      min_value: -40
+      max_value: 0
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+#######################################################
+#############   Timeband settings
+#### Timeband 1
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} DHW Timeband 1 setting
+      address: 0x01A4
+      unit_of_measurement: "°C"
+      id: hotwater_set_temp_of_timeband_1
+      value_type: U_WORD
+      min_value: 28
+      max_value: 60
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} CO Timeband 1 setting
+      address: 0x01A5
+      unit_of_measurement: "°C"
+      id: heat_setpoint_of_timeband_1
+      value_type: U_WORD
+      min_value: 15
+      max_value: 50
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Cooling Timeband 1 setting
+      address: 0x01A6
+      unit_of_measurement: "°C"
+      id: cool_setpoint_of_timeband_1
+      value_type: U_WORD
+      min_value: 7
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+####Timeband 2
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} DHW Timeband 2 setting
+      address: 0x01A7
+      unit_of_measurement: "°C"
+      id: hotwater_set_temp_of_timeband_2
+      value_type: U_WORD
+      min_value: 28
+      max_value: 60
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} CO Timeband 2 setting
+      address: 0x01A8
+      unit_of_measurement: "°C"
+      id: heat_setpoint_of_timeband_2
+      value_type: U_WORD
+      min_value: 15
+      max_value: 50
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Cooling Timeband 2 setting
+      address: 0x01A9
+      unit_of_measurement: "°C"
+      id: cool_setpoint_of_timeband_2
+      value_type: U_WORD
+      min_value: 7
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+####Timeband 3
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} DHW Timeband 3 setting
+      address: 0x01AA
+      unit_of_measurement: "°C"
+      id: hotwater_set_temp_of_timeband_3
+      value_type: U_WORD
+      min_value: 28
+      max_value: 60
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} CO Timeband 3 setting
+      address: 0x01AB
+      unit_of_measurement: "°C"
+      id: heat_setpoint_of_timeband_3
+      value_type: U_WORD
+      min_value: 15
+      max_value: 50
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+      bitmask: 0x00FF
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} Cooling Timeband 3 setting
+      address: 0x01AC
+      unit_of_measurement: "°C"
+      id: cool_setpoint_of_timeband_3
+      value_type: U_WORD
+      min_value: 7
+      max_value: 30
+      lambda: "return x * 0.5;"
+      write_lambda: "return x / 0.5;"
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
+
+########################################################
+
+    - platform: modbus_controller
+      modbus_controller_id: sprsun_pc
+      name: ${friendly_name} R94 Oil return frequency
+      address: 0x01BB
+      unit_of_measurement: "Hz"
+      id: r94_oil_return_freq
+      value_type: U_WORD
+      min_value: 10
+      max_value: 70
+      step: 1
+      mode: box
+      entity_category: config
+      skip_updates: 10
