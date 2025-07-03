@@ -140,8 +140,20 @@ globals:
     restore_value: yes
     initial_value: "0.3"
 
+switch:
+  - platform: factory_reset
+    id: factory_reset_switch
+    name: Restart with Factory Default Settings
 
-binary_sensor: 
+binary_sensor:
+- platform: gpio
+  pin: GPIO22
+  id: factory_reset_button
+  name: "Factory Reset Button"
+  on_press:
+    then:
+    - switch.turn_on: factory_reset_switch
+
 - platform: modbus_controller
   modbus_controller_id: sprsun_pc
   name: Warming DHW

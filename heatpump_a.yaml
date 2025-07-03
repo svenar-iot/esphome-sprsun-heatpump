@@ -94,6 +94,15 @@ modbus_controller:
     setup_priority: -10
     update_interval: 10s
 
+binary_sensor:
+  - platform: gpio
+    pin: GPIO22
+    id: factory_reset_button
+    name: "Factory Reset Button"
+    on_press:
+      then:
+        - switch.turn_on: factory_reset_switch
+
 sensor:
   - platform: uptime
     id: uptime_sec
@@ -190,6 +199,10 @@ sensor:
     internal: true
 
 switch:
+  - platform: factory_reset
+    id: factory_reset_switch
+    name: Restart with Factory Default Settings
+
   - platform: modbus_controller
     modbus_controller_id: sprsun
     name: "Unit On"
