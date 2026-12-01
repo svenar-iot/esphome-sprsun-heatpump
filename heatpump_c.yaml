@@ -1,0 +1,591 @@
+substitutions:
+  devicename: heatpump
+  description: Heatpump Controller
+
+esphome:
+  name: "${devicename}"
+  comment: "${description}"
+  friendly_name: "${description}"
+  name_add_mac_suffix: true
+  project:
+    name: "${devicename}.${description}"
+    version: 1.0.0
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  baud_rate: 0
+
+api:
+
+web_server:
+  port: 80
+  version: 3
+
+ota:
+  platform: esphome
+
+wifi:
+  power_save_mode: none
+  ap:
+    ssid: "${devicename}-setup"
+    password: "heatpump"
+
+captive_portal:
+
+output:
+  - platform: gpio
+    id: orange_led_out
+    pin: GPIO18
+  - platform: gpio
+    id: green_led_out
+    pin: GPIO19
+
+uart:
+  id: mod_bus
+  tx_pin: 17
+  rx_pin: 16
+  baud_rate: 19200
+  data_bits: 8
+  parity: NONE
+  stop_bits: 2
+
+modbus:
+  id: heatpump_modbus
+  flow_control_pin: 5
+  send_wait_time: 2000ms
+  turnaround_time: 600ms
+
+modbus_controller:
+  - id: spr_fast
+    address: 0x1
+    modbus_id: heatpump_modbus
+    setup_priority: -10
+    update_interval: 5s
+    max_cmd_retries: 2
+
+  - id: spr_slow
+    address: 0x1
+    modbus_id: heatpump_modbus
+    setup_priority: -10
+    update_interval: 20s
+    max_cmd_retries: 2
+
+switch:
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_power
+    name: "Power"
+    address: 0x32
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x1
+    write_lambda: |-
+
+      float raw = id(spr_param_marker).state;
+      uint16_t current = std::isfinite(raw) ? (uint16_t) raw : 0x0000;
+      uint16_t wanted = x ? (uint16_t)(current | 0x0001) : (uint16_t)(current & 0xFFFE);
+      item->write_single_register(item->write_address(), wanted);
+      return {};
+
+select:
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_mode
+    name: "Unit mode"
+    address: 0x36
+    reuse_previous_range: true
+    value_type: U_WORD
+    optionsmap:
+      "DHW": 0
+      "Heating": 1
+      "Cooling": 2
+      "Heating+DHW": 3
+      "Cooling+DHW": 4
+
+number:
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_setpoint_heat
+    name: "Heating setpoint"
+    address: 0xCC
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    min_value: 10
+    max_value: 55
+    step: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    multiply: 2
+    write_lambda: |-
+      float raw = id(spr_raw_sp_heat).state;
+      uint16_t upper = std::isfinite(raw) ? (uint16_t)((uint16_t) raw & 0xFF00) : 0x0000;
+      item->write_single_register(item->write_address(), (uint16_t)(upper | ((uint16_t) x & 0x00FF)));
+      return {};
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_setpoint_cool
+    name: "Cooling setpoint"
+    address: 0xCB
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    min_value: 12
+    max_value: 30
+    step: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    multiply: 2
+    write_lambda: |-
+      float raw = id(spr_raw_sp_cool).state;
+      uint16_t upper = std::isfinite(raw) ? (uint16_t)((uint16_t) raw & 0xFF00) : 0x0000;
+      item->write_single_register(item->write_address(), (uint16_t)(upper | ((uint16_t) x & 0x00FF)));
+      return {};
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_setpoint_dhw
+    name: "Hot water setpoint"
+    address: 0xCA
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    min_value: 10
+    max_value: 55
+    step: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    multiply: 2
+    write_lambda: |-
+      float raw = id(spr_raw_sp_dhw).state;
+      uint16_t upper = std::isfinite(raw) ? (uint16_t)((uint16_t) raw & 0xFF00) : 0x0000;
+      item->write_single_register(item->write_address(), (uint16_t)(upper | ((uint16_t) x & 0x00FF)));
+      return {};
+
+sensor:
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_param_marker
+    name: "Parameter marker (raw)"
+    address: 0x32
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    internal: true
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_raw_sp_heat
+    name: "Setpoint heat (raw)"
+    address: 0xCC
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    internal: true
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_raw_sp_cool
+    name: "Setpoint cool (raw)"
+    address: 0xCB
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    internal: true
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_raw_sp_dhw
+    name: "Setpoint dhw (raw)"
+    address: 0xCA
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    internal: true
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_inlet
+    name: "Inlet water temperature"
+    address: 0x0E
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_dhw
+    name: "Hot water tank temperature"
+    address: 0x0F
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_ambient
+    name: "Ambient temperature"
+    address: 0x11
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_outlet
+    name: "Outlet water temperature"
+    address: 0x12
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_suction
+    name: "Suction gas temperature"
+    address: 0x15
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_coil
+    name: "Coil temperature"
+    address: 0x16
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_exhaust
+    name: "Exhaust gas temperature"
+    address: 0x1B
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_eev1_step
+    name: "EEV1 steps"
+    address: 0x1C
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    state_class: measurement
+    accuracy_decimals: 0
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_eev2_step
+    name: "EEV2 steps"
+    address: 0x1D
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    state_class: measurement
+    accuracy_decimals: 0
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_comp_frequency
+    name: "Compressor frequency"
+    address: 0x1E
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "Hz"
+    state_class: measurement
+    accuracy_decimals: 0
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_dc_bus_voltage
+    name: "DC bus voltage"
+    address: 0x21
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "V"
+    state_class: measurement
+    accuracy_decimals: 0
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_temp_driving
+    name: "Driving temperature"
+    address: 0x22
+    reuse_previous_range: true
+    register_type: holding
+    value_type: S_WORD
+    filters:
+      - multiply: 0.5
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_comp_current
+    name: "Compressor current"
+    address: 0x23
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_comp_target_frequency
+    name: "Target frequency"
+    address: 0x24
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "Hz"
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_press_suction
+    name: "Suction pressure"
+    address: 0x2F
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    filters:
+      - multiply: 0.1
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 2
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_press_discharge
+    name: "Discharge pressure"
+    address: 0x30
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    filters:
+      - multiply: 0.1
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 2
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_uptime_target_fan
+    name: "DC fan target"
+    address: 0x31
+    reuse_previous_range: true
+    register_type: holding
+    value_type: U_WORD
+    state_class: measurement
+    accuracy_decimals: 0
+
+binary_sensor:
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_flow_switch
+    name: "Flow switch"
+    address: 0x02
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x10
+    device_class: problem
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_high_pressure_switch
+    name: "High pressure switch"
+    address: 0x02
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x20
+    device_class: problem
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_dhw_demand
+    name: "DHW demand"
+    address: 0x03
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x01
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_heating_demand
+    name: "Heating demand"
+    address: 0x03
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x02
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_cooling_demand
+    name: "Cooling demand"
+    address: 0x03
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x20
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_alarm
+    name: "Alarm"
+    address: 0x03
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x40
+    device_class: problem
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_defrost
+    name: "Defrost"
+    address: 0x03
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x80
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_compressor
+    name: "Compressor"
+    address: 0x04
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x01
+    device_class: running
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_fan
+    name: "Fan"
+    address: 0x04
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x20
+    device_class: running
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_four_way_valve
+    name: "4-way valve"
+    address: 0x04
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x40
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_ac_pump
+    name: "A-C pump"
+    address: 0x06
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x01
+    device_class: running
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_pump
+    name: "Pump"
+    address: 0x06
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x40
+    device_class: running
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_fast
+    id: spr_dhw_heater
+    name: "Hot water heater"
+    address: 0x05
+    reuse_previous_range: true
+    register_type: holding
+    bitmask: 0x80
+
+text_sensor:
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_controller_version
+    name: "Controller version"
+    address: 0x2C
+    reuse_previous_range: true
+    register_type: holding
+    response_size: 2
+    internal: true
+  
+  - platform: modbus_controller
+    modbus_controller_id: spr_slow
+    id: spr_display_version
+    name: "Display version"
+    address: 0x2D
+    reuse_previous_range: true
+    register_type: holding
+    response_size: 2
+    internal: true
